@@ -9,7 +9,7 @@ from visualization_msgs.msg import Marker, MarkerArray
 from vision_interfaces.msg import YoloDetections, YoloDetection
 from geometry_msgs.msg import PointStamped
 from std_srvs.srv import SetBool, Trigger
-from std_msgs.msg import Float32, Bool
+from std_msgs.msg import Float32
 from tf2_ros.buffer import Buffer
 from tf2_ros.transform_listener import TransformListener
 import tf2_geometry_msgs
@@ -85,7 +85,6 @@ class PersonTrackerNode(Node):
         self.pub_confidence = self.create_publisher(Float32, '/hri/human_tracking/confidence', 10)
         self.pub_look_at = self.create_publisher(PointStamped, '/hardware/head/look_at', 10)
         self.marker_pub = self.create_publisher(MarkerArray, '/human_detection/track_markers', 10)
-        self.pub_bypass = self.create_publisher(Bool, '/navigation/camera_obstacles/bypass', 10)
 
         self.srv_focus = self.create_service(SetBool, '/vision/focus', self.handle_focus_service)
         self.srv_focus_enable = self.create_service(Trigger,'/vision/focus/enable', self.handle_focus_enable_service)
@@ -106,15 +105,8 @@ class PersonTrackerNode(Node):
             msg.point = target_point
             self.pub_look_at.publish(msg)
 
-            bypass_msg = Bool()
-            bypass_msg.data = True
-            self.pub_bypass.publish(bypass_msg)
-
     def handle_focus_enable_service(self, request, response):
         self.tracking_enabled = True
-        msg_bypass = Bool()
-        msg_bypass.data = True
-        self.pub_bypass.publish(msg_bypass)
         self.cli_enable_continuous.call_async(SetBool.Request(data=True))
         response.success = True
         response.message = "Head tracking focus ENABLED"
@@ -123,9 +115,6 @@ class PersonTrackerNode(Node):
 
     def handle_focus_disable_service(self, request, response):
         self.tracking_enabled = False
-        bypass_msg = Bool()
-        bypass_msg.data = False
-        self.pub_bypass.publish(bypass_msg)
         self.cli_enable_continuous.call_async(SetBool.Request(data=False))
         response.success = True
         response.message = "Head tracking focus DISABLED"
@@ -135,9 +124,6 @@ class PersonTrackerNode(Node):
     def handle_focus_service(self, request, response):
         """Manejador del servicio para activar/desactivar el seguimiento visual."""
         self.tracking_enabled = request.data
-        bypass_msg = Bool()
-        bypass_msg.data = self.tracking_enabled
-        self.pub_bypass.publish(bypass_msg)
         self.cli_enable_continuous.call_async(SetBool.Request(data=self.tracking_enabled))
         response.success = True
         status = "ENABLED" if self.tracking_enabled else "DISABLED"
@@ -247,11 +233,6 @@ class PersonTrackerNode(Node):
 
         if self.target_id is None or self.lost_frames >= MAX_LOST_FRAMES:
             
-            if self.tracking_enabled:
-                bypass_msg = Bool()
-                bypass_msg.data = False
-                self.pub_bypass.publish(bypass_msg)
-            
             confirmed = [t for t in self.tracks if t.is_confirmed]
             if confirmed:
                 center_x = self.latest_pc.width / 2
@@ -295,19 +276,10 @@ class PersonTrackerNode(Node):
             self.pub_target.publish(p_base)
             
             if self.tracking_enabled:
-                bypass_msg = Bool()
-                bypass_msg.data = True
-                self.pub_bypass.publish(bypass_msg)
-
                 if self.last_published_pos is None or \
                    np.linalg.norm(self.smoothed_pos - self.last_published_pos) > HEAD_MOVEMENT_THRESHOLD:
                     self.pub_look_at.publish(p_base)
                     self.last_published_pos = self.smoothed_pos.copy()
-            else:
-                bypass_msg = Bool()
-                bypass_msg.data = False
-                self.pub_bypass.publish(bypass_msg)
-
             self._publish_marker(p_base, tid)
         except Exception as e:
             self.get_logger().error(f"Transform error: {e}")
