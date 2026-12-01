@@ -81,9 +81,12 @@ class HumanDetectorNode(Node):
             # Publicamos los keypoints
             self.publish_keypoints(detections)
 
-        # 3. Publicar la imagen final
-        self.human_pose_image_pub.publish(
-            self.bridge.cv2_to_imgmsg(display_frame, encoding='bgr8'))
+        # 3. Publicar la imagen final con header valido
+        out_msg = self.bridge.cv2_to_imgmsg(display_frame, encoding='bgr8')
+        out_msg.header = msg.header
+        if out_msg.header.stamp.sec == 0 and out_msg.header.stamp.nanosec == 0:
+            out_msg.header.stamp = self.get_clock().now().to_msg()
+        self.human_pose_image_pub.publish(out_msg)
 
     def publish_keypoints(self, detections):
         msg = PersonTracks()

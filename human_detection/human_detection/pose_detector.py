@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
+import threading
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image, PointCloud2, CameraInfo
+from std_msgs.msg import Header
 from cv_bridge import CvBridge
 from geometry_msgs.msg import TransformStamped, PointStamped
 import cv2
 import numpy as np
 import tf2_ros
 import struct
-from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 from human_interfaces.srv import DetectPointing
 from .yolo_model import YoloDetector
 import tf2_geometry_msgs 
@@ -31,15 +33,26 @@ class HumanDetectorNode(Node):
 
         # Variables
         self.latest_frame = None
+        self.latest_header = None
         self.last_cloud = None
         self.frame_id = None
         self.camera_info = None  
         self.customer_tf = None
+        self._frame_lock = threading.Lock()
+        self._debug_lock = threading.Lock()
+        self._pending_debug_msg = None
+        self._pending_debug_remaining = 0
 
         qos_profile = QoSProfile(
             reliability=ReliabilityPolicy.BEST_EFFORT,
             history=HistoryPolicy.KEEP_LAST,
             depth=1
+        )
+        debug_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
         )
         self.declare_parameter("image_topic", "/kinect/image_raw")
         self.declare_parameter("pointcloud_topic", "/kinect/points")
@@ -54,7 +67,8 @@ class HumanDetectorNode(Node):
         self.pcd_sub = self.create_subscription(PointCloud2, self.pointcloud_topic, self.pcd_callback, qos_profile)
         self.camera_info_sub = self.create_subscription(CameraInfo, self.camera_info_topic, self._camera_info_callback, 10)
         
-        self.human_pose_image_pub = self.create_publisher(Image, '/human_detection/pose_image_wrist', 10)
+        self.human_pose_image_pub = self.create_publisher(Image, '/human_detection/pose_image_wrist', debug_qos)
+        self._debug_repub_timer = self.create_timer(0.25, self._republish_debug_image)
         
         # Servicio actualizado
         self.create_service(DetectPointing, '/human_detection/detect_wrist', self.handle_service)
@@ -67,9 +81,39 @@ class HumanDetectorNode(Node):
         self.get_logger().info(f"[VISION NODE] CameraInfo recibido: fx={msg.k[0]:.1f} fy={msg.k[4]:.1f}")
 
     def image_callback(self, msg):
-        if self.frame_id is None:
-            self.frame_id = msg.header.frame_id
-        self.latest_frame = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+        cv_img = self.bridge.imgmsg_to_cv2(msg, desired_encoding='bgr8')
+        with self._frame_lock:
+            if self.frame_id is None:
+                self.frame_id = msg.header.frame_id
+            self.latest_frame = cv_img
+            self.latest_header = msg.header
+
+    def _build_valid_header(self, header):
+        out = Header()
+        if header is not None:
+            out.stamp = header.stamp
+            out.frame_id = header.frame_id
+        if out.stamp.sec == 0 and out.stamp.nanosec == 0:
+            out.stamp = self.get_clock().now().to_msg()
+        if not out.frame_id:
+            out.frame_id = self.frame_id or "camera_color_optical_frame"
+        return out
+
+    def _publish_debug_image(self, frame, header, burst_retries=3):
+        debug_img = self.bridge.cv2_to_imgmsg(frame, 'bgr8')
+        debug_img.header = self._build_valid_header(header)
+        with self._debug_lock:
+            self._pending_debug_msg = debug_img
+            self._pending_debug_remaining = burst_retries
+        self.human_pose_image_pub.publish(debug_img)
+
+    def _republish_debug_image(self):
+        with self._debug_lock:
+            if self._pending_debug_msg is None or self._pending_debug_remaining <= 0:
+                return
+            msg = self._pending_debug_msg
+            self._pending_debug_remaining -= 1
+        self.human_pose_image_pub.publish(msg)
 
     def pcd_callback(self, msg):
         self.last_cloud = msg
@@ -149,15 +193,17 @@ class HumanDetectorNode(Node):
         response.direction = "none"
         response.point = PointStamped()
 
-        if self.latest_frame is None or self.last_cloud is None:
-            self.get_logger().warn("Sensores no listos (RGB/PCD)")
-            return response
+        with self._frame_lock:
+            if self.latest_frame is None or self.last_cloud is None:
+                self.get_logger().warn("Sensores no listos (RGB/PCD)")
+                return response
+            frame = self.latest_frame.copy()
+            frame_header = self.latest_header
 
         # Leer argumentos del request
         action = request.action_type.lower().strip()
         side = request.arm_side.lower().strip() if request.arm_side else "any"
 
-        frame = self.latest_frame.copy()
         detections = self.detector.infer(frame)
         
         target_person = None
@@ -249,15 +295,15 @@ class HumanDetectorNode(Node):
 
                 self.publish_human_tf(p3d_pecho, clean_name, self.last_cloud.header.stamp)
 
-            cv2.rectangle(frame, (int(roi[0]), int(roi[1])), (int(roi[2]), int(roi[3])), (0, 0, 255), 2) # ROI torso
-            cv2.circle(frame, (tgt_x, tgt_y), 15, (0, 255, 0), -1) # Muñeca
-            cv2.circle(frame, (pecho_x, pecho_y), 15, (255, 0, 0), -1) # Pecho
-            cv2.line(frame, (pecho_x, pecho_y), (tgt_x, tgt_y), (255, 255, 0), 2)
-            cv2.putText(frame, f"{action} (Torso)", (pecho_x - 40, pecho_y - 20), 
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
-            
-            debug_img = self.bridge.cv2_to_imgmsg(frame, 'bgr8')
-            self.human_pose_image_pub.publish(debug_img)
+                cv2.rectangle(frame, (int(roi[0]), int(roi[1])), (int(roi[2]), int(roi[3])), (0, 0, 255), 2) # ROI torso
+                cv2.circle(frame, (tgt_x, tgt_y), 15, (0, 255, 0), -1) # Muñeca
+                cv2.circle(frame, (pecho_x, pecho_y), 15, (255, 0, 0), -1) # Pecho
+                cv2.line(frame, (pecho_x, pecho_y), (tgt_x, tgt_y), (255, 255, 0), 2)
+                text_y = max(25, pecho_y - 20)
+                cv2.putText(frame, f"{action} (Torso)", (max(10, pecho_x - 40), text_y), 
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
+                
+                self._publish_debug_image(frame, frame_header)
 
         return response
 

@@ -124,10 +124,12 @@ class HumanDetectorNode(Node):
         if len(detections) > 0:
             frame = draw_pose(frame, detections[0]['keypoints'])
         
-        # Publicar imagen con pose
-        self.human_pose_image_pub.publish(
-            self.bridge.cv2_to_imgmsg(frame, 'bgr8')
-        )
+        # Publicar imagen con pose y header valido
+        out_msg = self.bridge.cv2_to_imgmsg(frame, 'bgr8')
+        out_msg.header = msg.header
+        if out_msg.header.stamp.sec == 0 and out_msg.header.stamp.nanosec == 0:
+            out_msg.header.stamp = self.get_clock().now().to_msg()
+        self.human_pose_image_pub.publish(out_msg)
 
         
     def handle_service(self, request, response):
